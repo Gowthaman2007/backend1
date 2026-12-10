@@ -1,89 +1,82 @@
-import dotenv from "dotenv";    
-dotenv.config();
-
+import express from "express";
 import request from "supertest";
-import mongoose from "mongoose";
-import app from "../server.js";
-import User from "../model/User.js";
+import { jest } from "@jest/globals";
 
-beforeAll(async () => {
-    // Connect to the test database
-    await mongoose.connect(process.env.MONGO_URI);
-});
-afterEach(async () => {
-    // Disconnect from the test database
-    await User.deleteMany({});
-});
-afterAll(async () => {
-    await mongoose.connection.close();
-});
-describe("Authentication API", () => {
-    test("should register a new user", async () => {
-        const res = await request(app)
-            .post("/api/auth/register")
-            .send({
-                username: "kodie",
-                email: "kodie@example.com",
-                password: "password123"
-            });
-        expect(res.status).toBe(201);
-        expect(res.body.message).toBe("User registered successfully");
-        expect(res.body.user.email).toBe("kodie@example.com");
-        const user = await User.findOne({ email: "kodie@example.com" });
-        expect(user).not.toBeNull();
-        expect(user.password).not.toBe("password123"); // Password should be hashed
+const saveUser = jest.fn();
 
-    });
-    test("should reject duplicate email registration", async () => {
-        await request(app)
-            .post("/api/auth/register")
-            .send({
-                username: "kodie",
-                email: "kodie@example.com",
-                password: "password123"
-            });
-        const res = await request(app)
-            .post("/api/auth/register")
-            .send({
-                username: "kodie2",
-                email: "kodie@example.com",
-                password: "password456"
-            });
-        expect(res.status).toBe(400);
-        expect(res.body.message).toBe("Email already exists");
-    });
-    describe("Authentication API", () => {
-        test("should reject registration without password", async () => {
-            const res = await request(app)
-                .post("/api/auth/register")
-                .send({
-                    username: "kodie",
-                    email: "kodie@example.com"
-                });
-            expect(res.status).toBe(400);
-            expect(res.body.message).toBe("Password is required");
-        });
-    });
-test("should reject duplicate email", async () => {
-    // First, register a user
-    await request(app)
+class MockAuthUser {
+    constructor(fields) {
+        Object.assign(this, fields);
+        this.id = "user-id";
+        this.role = "user";
+        this.tokenVersion = 0;
+    }
+
+    save() {
+        return saveUser(this);
+    }
+}
+
+jest.unstable_mockModule("../models/Users.js", () => ({
+    default: MockAuthUser
+}));
+
+const { default: authRoutes } = await import("../routes/authRoutes.js");
+const app = express();
+app.use(express.json());
+app.use("/api/auth", authRoutes);
+
+beforeAll(() => {
+    process.env.JWT_SECRET = "test-secret-with-at-least-32-bytes-long";
+});
+
+beforeEach(() => {
+    saveUser.mockReset();
+});
+
+test("registers a user with a normalized email and hashed password", async () => {
+    saveUser.mockResolvedValue(undefined);
+
+    const response = await request(app)
         .post("/api/auth/register")
         .send({
-            username: "kodie",
+            name: "  Kodie  ",
+            email: "Kodie@example.com",
+            password: "password123"
+        });
+
+    expect(response.status).toBe(201);
+    expect(response.body.user).toMatchObject({
+        id: "user-id",
+        name: "Kodie",
+        email: "kodie@example.com",
+        role: "user"
+    });
+    expect(response.body.user.password).toBeUndefined();
+    expect(saveUser).toHaveBeenCalledTimes(1);
+    expect(saveUser.mock.calls[0][0].password).not.toBe("password123");
+});
+
+test("rejects registration with invalid credentials", async () => {
+    const response = await request(app)
+        .post("/api/auth/register")
+        .send({ name: "Kodie", email: "not-an-email", password: "short" });
+
+    expect(response.status).toBe(400);
+    expect(saveUser).not.toHaveBeenCalled();
+});
+
+test("reports duplicate email registration", async () => {
+    saveUser.mockRejectedValue({ code: 11000 });
+
+    const response = await request(app)
+        .post("/api/auth/register")
+        .send({
+            name: "Kodie",
             email: "kodie@example.com",
             password: "password123"
         });
-    // Then, try to register another user with the same email
-    const res = await request(app)
-        .post("/api/auth/register")
-        .send({
-            username: "kodie2",
-            email: "kodie@example.com",
-            password: "password456"
-        });
-    expect(res.status).toBe(400);
-    expect(res.body.message).toBe("Email already exists");
-    expect(res.headers["set-cookie"]).toBeDefined();
-    expect(res.headers["set-cookie"]).not.toBeFalsy();
-});
 
+    expect(response.status).toBe(409);
+    expect(response.body.message).toBe("An account with this email already exists");
+});
